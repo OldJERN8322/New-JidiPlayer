@@ -619,7 +619,17 @@ void MidiOutputEngine::PlaybackThread() {
 
             const auto& event = (*eventList)[eventPos];
             if (hasLoopPoints.load() && isLooping.load()) {
-                if ((uint64_t)event.tick >= loopEndTick.load()) break;
+                const uint64_t loopEnd = loopEndTick.load();
+                if ((uint64_t)event.tick >= loopEnd) {
+                    double loopEndScheduledTime = accumulatedMicroseconds +
+                        (double)(loopEnd - lastProcessedTick) * effectiveMicrosPerTick;
+                    if (loopEndScheduledTime > (double)elapsedVirtualMicros) {
+                        std::this_thread::yield();
+                        break;
+                    }
+                    LoopBackToTick(loopStartTick.load());
+                    break;
+                }
             }
 
             double scheduledTime = accumulatedMicroseconds + (double)(event.tick - lastProcessedTick) * effectiveMicrosPerTick;    

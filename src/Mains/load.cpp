@@ -181,7 +181,7 @@ struct MidiReader {
 
     uint16_t readU16() {
         if (!data || pos + 2 > totalSize) return 0;
-        uint16_t v = (static_cast<uint16_t>(data[pos]) << 8) | data[pos + 1];
+        uint16_t v = (static_cast<uint16_t>(data[pos    ]) << 8) | data[pos + 1];
         pos += 2;
         return v;
     }
@@ -367,6 +367,9 @@ std::vector<TempoEvent> collectGlobalTempoEvents(const std::string& filename) {
     uint16_t ppq    = r.readU16();
     (void)format; (void)ppq;
     if (hdrLen > 6) r.skip(hdrLen - 6);
+    
+    // Use an unordered map to elegantly squash stacked tempos at identical ticks
+    std::unordered_map<uint32_t, uint32_t> tempoMap;
 
     for (uint16_t t = 0; t < nTracks && !r.eof(); ++t) {
         uint32_t chunkId  = r.readU32(); 
@@ -378,10 +381,23 @@ std::vector<TempoEvent> collectGlobalTempoEvents(const std::string& filename) {
         size_t   bytesLeft = chunkLen;
         auto consume = [&](size_t n) { if (n <= bytesLeft) bytesLeft -= n; };
 
+        // We must manually decrement bytesLeft for VLQ otherwise stream falls out of sync
+        auto readVLQCounted = [&]() -> uint32_t {
+            uint32_t val = 0;
+            for (int i = 0; i < 4 && bytesLeft > 0 && !r.eof(); ++i) {
+                uint8_t b = r.readU8();
+                bytesLeft--;
+                val = (val << 7) | (b & 0x7F);
+                if (!(b & 0x80)) break;
+            }
+            return val;
+        };
+
         while (bytesLeft > 0 && !r.eof()) {
-            uint32_t delta = r.readVLQ(); consume(0); 
+            uint32_t delta = readVLQCounted(); 
             absTick += delta;
 
+            if (bytesLeft == 0) break;
             uint8_t statusByte = r.readU8(); consume(1);
 
             uint8_t firstData = 0xFF;
@@ -400,29 +416,39 @@ std::vector<TempoEvent> collectGlobalTempoEvents(const std::string& filename) {
 
             if (status == 0xFF) {
                 runStatus = 0;
+                if (bytesLeft < 1) break;
                 uint8_t  metaType = r.readU8(); consume(1);
-                uint32_t metaLen  = r.readVLQ(); consume(0);
-                if (metaType == 0x51 && metaLen == 3) {
+                uint32_t metaLen  = readVLQCounted();
+                
+                if (metaType == 0x51 && metaLen == 3 && bytesLeft >= 3) {
                     uint32_t tempo = r.readU24(); consume(3);
-                    tempos.push_back({ absTick, tempo });
+                    tempoMap[absTick] = tempo; // Overwrite duplicates naturally
                 } else {
-                    r.skip(metaLen); consume(metaLen);
+                    if (metaLen > 0 && bytesLeft >= metaLen) {
+                        r.skip(metaLen); consume(metaLen);
+                    }
                 }
             } else if (status == 0xF0 || status == 0xF7) {
                 runStatus = 0;
-                uint32_t sysLen = r.readVLQ(); consume(0);
-                r.skip(sysLen); consume(sysLen);
+                uint32_t sysLen = readVLQCounted();
+                if (sysLen > 0 && bytesLeft >= sysLen) {
+                    r.skip(sysLen); consume(sysLen);
+                }
             } else {
                 uint8_t type = status & 0xF0;
                 if (type == 0xC0 || type == 0xD0) {
-                    if (firstData == 0xFF) { r.readU8(); consume(1); }
+                    if (firstData == 0xFF) { if (bytesLeft > 0) { r.readU8(); consume(1); } }
                 } else {
-                    if (firstData == 0xFF) { r.readU8(); consume(1); }
-                    r.readU8(); consume(1);
+                    if (firstData == 0xFF) { if (bytesLeft > 0) { r.readU8(); consume(1); } }
+                    if (bytesLeft > 0) { r.readU8(); consume(1); }
                 }
             }
         }
         if (bytesLeft > 0) r.skip((uint32_t)bytesLeft);
+    }
+    
+    for (const auto& pair : tempoMap) {
+        tempos.push_back({ pair.first, pair.second });
     }
 
     std::sort(tempos.begin(), tempos.end(),
@@ -449,6 +475,11 @@ std::vector<CCEvent> loadStreamingMidiData(
     s_CompressNote.clear();
     g_midiTitle.clear();
     bool titleSetExplicitly = false;
+    
+    // Variables to track the absolute first tempo and squash identical ticks
+    uint32_t firstTempoTick = 0xFFFFFFFF;
+    int firstTempoVal = -1;
+    std::unordered_map<uint32_t, uint32_t> tempoMap;
 
     if (r.totalSize > 0) {
         size_t estimatedEvents = r.totalSize / 4;
@@ -456,7 +487,6 @@ std::vector<CCEvent> loadStreamingMidiData(
             s_globalEvents.reserve(estimatedEvents);
         } catch (...) {}
         try {
-            // Cap to 1M to prevent reserving 550MB on Black MIDIs with 0 CC events
             ccEvents.reserve(std::min<size_t>(estimatedEvents / 8, 1000000ULL));
         } catch (...) {}
     }
@@ -549,13 +579,15 @@ std::vector<CCEvent> loadStreamingMidiData(
                     }
                 } else if (metaType == 0x51 && metaLen == 3 && bytesLeft >= 3) {
                     uint32_t tempoVal = r.readU24(); bytesLeft -= 3;
-                    if (absTick == 0 && s_globalEvents.empty() &&
-                        initialTempo == (int)MidiTiming::DEFAULT_TEMPO_MICROSECONDS) {
-                        initialTempo = (int)tempoVal;
+                    
+                    if (absTick < firstTempoTick) {
+                        firstTempoTick = absTick;
+                        firstTempoVal = (int)tempoVal;
+                    } else if (absTick == firstTempoTick) {
+                        firstTempoVal = (int)tempoVal;
                     }
-                    MidiEvent ev(absTick, EventType::TEMPO, 0);
-                    ev.setTempo(tempoVal);   
-                    s_globalEvents.push_back(ev);
+                    
+                    tempoMap[absTick] = tempoVal; // Resolves stacked tempos at the exact same tick automatically
                 } else if (metaType == 0x58 && metaLen == 4 && bytesLeft >= 4) {
                     uint8_t nn = r.readU8(); bytesLeft--;
                     uint8_t dd = r.readU8(); bytesLeft--;
@@ -801,6 +833,17 @@ std::vector<CCEvent> loadStreamingMidiData(
         if (bytesLeft > 0) r.skip((uint32_t)bytesLeft);
     }
     
+    // Inject deduplicated tempos safely to ensure identical ticks don't break the sorter
+    for (const auto& pair : tempoMap) {
+        MidiEvent ev(pair.first, EventType::TEMPO, 0);
+        ev.setTempo(pair.second);
+        s_globalEvents.push_back(ev);
+    }
+
+    if (firstTempoVal != -1) {
+        initialTempo = firstTempoVal;
+    }
+
     if (progress) {
         progress->currentNotes = totalNoteCount;
         progress->loadPhase = 2; 
@@ -867,7 +910,6 @@ std::vector<CCEvent> loadStreamingMidiData(
         }
     }
 
-    // In-place sort prevents allocating 4.4GB of duplicate temporary memory
     std::sort(s_globalEvents.begin(), s_globalEvents.end(),
         [](const MidiEvent& a, const MidiEvent& b) {
             if (a.tick != b.tick) return a.tick < b.tick;

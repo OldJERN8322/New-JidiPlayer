@@ -219,6 +219,7 @@ static bool     g_roundShaderOk        = false;
 static int      g_roundCapTexelsLoc    = -1;
 static int      g_roundTexelToPxXLoc   = -1;
 static int      g_roundRowHeightPxLoc  = -1;
+static int      g_roundTexWidthLoc     = -1;
 
 static constexpr int ROUND_CAP_TEXELS = 6;
 
@@ -232,28 +233,43 @@ static void EnsureRoundedNoteShader() {
         "in vec4 fragColor;\n"
         "uniform sampler2D texture0;\n"
         "uniform vec4 colDiffuse;\n"
-        "uniform float capTexels;\n"        // ROUND_CAP_TEXELS
+        "uniform float capTexels;\n"        // ROUND_CAP_TEXELS (e.g. 6.0)
         "uniform float texelToScreenPxX;\n" // screen px per source texel (horizontal)
         "uniform float rowHeightPx;\n"      // screen px spanned by one MIDI pitch row
+        "uniform float texWidth;\n"         // total texture width (g_texW)
         "out vec4 finalColor;\n"
         "void main() {\n"
         "    vec4 s = texture(texture0, fragTexCoord);\n"
         "    float code = s.a * 255.0;\n"
-        "    if (code < 0.5) { finalColor = vec4(0.0); return; }\n" // background
-        "    if (code > 254.5) { finalColor = vec4(s.rgb, 1.0) * colDiffuse; return; }\n" // interior, far from any real edge
-        "    float band = floor((code - 1.0) / capTexels);\n"
-        "    float localCode = code - band * capTexels;\n"
-        "    float edgeDistX = (localCode - 1.0) * texelToScreenPxX;\n" // distance to the real edge, in screen px
-        "    float rowFrac = fract(fragTexCoord.y * 128.0);\n"          // 0..1 position within THIS pitch row's band
-        "    float edgeDistY;\n"
-        "    if (band < 0.5)      edgeDistY = min(rowFrac, 1.0 - rowFrac) * rowHeightPx;\n" // both edges relevant
-        "    else if (band < 1.5) edgeDistY = (1.0 - rowFrac) * rowHeightPx;\n"             // only bottom relevant
-        "    else                 edgeDistY = rowFrac * rowHeightPx;\n"                     // only top relevant
+        "    if (code < 0.5) { finalColor = vec4(0.0); return; }\n"
+        "    if (code > 254.5) { finalColor = vec4(s.rgb, 1.0) * colDiffuse; return; }\n"
+        "\n"
+        "    float u = fragTexCoord.x * texWidth;\n"
+        "    float fx = fract(u);\n"
+        "    float edgeDistX = 9999.0;\n"
+        "\n"
+        "    if (code <= capTexels + 0.5) {\n"
+        "        // Left cap (code 1..capTexels)\n"
+        "        float k = code - 1.0;\n"
+        "        edgeDistX = (k + fx) * texelToScreenPxX;\n"
+        "    } else if (code <= 2.0 * capTexels + 0.5) {\n"
+        "        // Right cap (code capTexels+1..2*capTexels)\n"
+        "        float k = code - capTexels - 1.0;\n"
+        "        edgeDistX = (k + (1.0 - fx)) * texelToScreenPxX;\n"
+        "    }\n"
+        "\n"
+        "    float rowFrac = fract(fragTexCoord.y * 128.0);\n"
+        "    float edgeDistY = min(rowFrac, 1.0 - rowFrac) * rowHeightPx;\n"
+        "\n"
         "    float R = min(rowHeightPx * 0.5, capTexels * texelToScreenPxX);\n"
-        "    if (edgeDistX >= R || edgeDistY >= R) { finalColor = vec4(s.rgb, 1.0) * colDiffuse; return; }\n" // flat body/seam, not in a corner box
-        "    vec2 q = vec2(R - edgeDistX, R - edgeDistY);\n" // position relative to the rounding circle's center
+        "    if (edgeDistX >= R || edgeDistY >= R) {\n"
+        "        finalColor = vec4(s.rgb, 1.0) * colDiffuse;\n"
+        "        return;\n"
+        "    }\n"
+        "\n"
+        "    vec2 q = vec2(R - edgeDistX, R - edgeDistY);\n"
         "    float dist = length(q);\n"
-        "    float alpha = 1.0 - smoothstep(R - 1.5, R + 1.5, dist);\n"
+        "    float alpha = 1.0 - smoothstep(R - 0.75, R + 0.75, dist);\n"
         "    finalColor = vec4(s.rgb, alpha) * colDiffuse;\n"
         "}\n";
 
@@ -263,6 +279,7 @@ static void EnsureRoundedNoteShader() {
         g_roundCapTexelsLoc   = GetShaderLocation(g_roundShader, "capTexels");
         g_roundTexelToPxXLoc  = GetShaderLocation(g_roundShader, "texelToScreenPxX");
         g_roundRowHeightPxLoc = GetShaderLocation(g_roundShader, "rowHeightPx");
+        g_roundTexWidthLoc    = GetShaderLocation(g_roundShader, "texWidth");
     }
 }
 
@@ -294,17 +311,16 @@ static bool     g_rtNeedsFullRedraw = true;
 static uint32_t g_ticksPerChunk     = 0;  
 static double   g_ticksPerChunkExact = 0.0; 
 
-static inline uint32_t ExactChunkOrigin(uint32_t bufOrigin, int c) {
-    return bufOrigin + (uint32_t)std::round((double)c * g_ticksPerChunkExact);
+static inline uint32_t GetChunkTick(uint64_t absoluteChunkIndex) {
+    return (uint32_t)std::round((double)absoluteChunkIndex * g_ticksPerChunkExact);
 }
-static inline uint32_t GetChunkStartTick(int c, uint32_t bufOrigin, uint64_t windowOffset) {
-    return ExactChunkOrigin(bufOrigin, windowOffset + c);
+
+static inline uint32_t GetChunkStartTick(int c, uint64_t windowOffset) {
+    return GetChunkTick(windowOffset + (uint64_t)c);
 }
-static inline uint32_t GetChunkEndTick(int c, uint32_t bufOrigin, uint64_t windowOffset) {
-    if (c < g_numChunks - 1) {
-        return ExactChunkOrigin(bufOrigin, windowOffset + c + 1);
-    }
-    return ExactChunkOrigin(bufOrigin, windowOffset + c) + g_ticksPerChunk;
+
+static inline uint32_t GetChunkEndTick(int c, uint64_t windowOffset) {
+    return GetChunkTick(windowOffset + (uint64_t)c + 1u);
 }
 
 static std::atomic<bool> g_paintBusy{ false };
@@ -342,8 +358,10 @@ static void PaintChunkRange(int chunkIdx, uint32_t tickStart, uint32_t tickEnd)
     const int    W    = g_chunkW;
     const int    base = chunkIdx * W;
     const double ppt  = g_pixPerTick;
+
     for (int y = 0; y < PIX_H; ++y)
         std::memset(&g_pixBuf[(size_t)y * g_texW + base], 0, (size_t)W * sizeof(uint32_t));
+
     thread_local std::vector<uint32_t> rowColors[128];
     for (int y = 0; y < 128; ++y) {
         rowColors[y].assign(W, 0u);
@@ -362,7 +380,7 @@ static void PaintChunkRange(int chunkIdx, uint32_t tickStart, uint32_t tickEnd)
 
     if (g_bgViewerType == ViewerType::TickLayer) {
         if (g_enableRenderOverlapRemove) {
-            // ---- TICK LAYER (Overlap Remove Enabled): Heap-Optimized Reverse K-Way Merge ----
+            // ---- TICK LAYER (Overlap Remove Enabled) ----
             thread_local std::vector<ReverseCursor> heap;
             heap.clear();
 
@@ -380,7 +398,7 @@ static void PaintChunkRange(int chunkIdx, uint32_t tickStart, uint32_t tickEnd)
                 int backLimit = 0;
                 while (ri != track.notes.begin() && backLimit < 2000) {
                     --ri; backLimit++;
-                    if (ri->endTick() <= tickStart) { ++ri; break; } // <--- Corrected
+                    if (ri->endTick() <= tickStart) { ++ri; break; }
                 }
                 ri_start = ri;
 
@@ -408,7 +426,6 @@ static void PaintChunkRange(int chunkIdx, uint32_t tickStart, uint32_t tickEnd)
                 if (n.note < 128) {
                     uint32_t rawEnd = n.endTick();
                     uint32_t clippedEnd = std::min(rawEnd, pitchNextStart[n.note]);
-                    
                     pitchNextStart[n.note] = n.startTick;
 
                     if (n.startTick < clippedEnd) {
@@ -424,7 +441,6 @@ static void PaintChunkRange(int chunkIdx, uint32_t tickStart, uint32_t tickEnd)
                             if (px1 <= px0) px1 = px0 + 1;
 
                             if (px0 < px1 && px0 < W) {
-                                if (px1 > W) px1 = W;
                                 int y = (PIX_H - 1) - (int)n.note;
                                 if ((unsigned)y < (unsigned)PIX_H) {
                                     Color col = GetTrackColorPFA((int)t, n.channel);
@@ -450,7 +466,7 @@ static void PaintChunkRange(int chunkIdx, uint32_t tickStart, uint32_t tickEnd)
             }
         }
         else {
-            // ---- TICK LAYER (Overlap Remove Disabled): Heap-Optimized Forward K-Way Merge ----
+            // ---- TICK LAYER (Overlap Remove Disabled) ----
             thread_local std::vector<ForwardCursor> heapF;
             heapF.clear();
 
@@ -465,7 +481,7 @@ static void PaintChunkRange(int chunkIdx, uint32_t tickStart, uint32_t tickEnd)
                 int backLimit = 0;
                 while (ri != track.notes.begin() && backLimit < 2000) {
                     --ri; backLimit++;
-                    if (ri->endTick() <= tickStart) { ++ri; break; } // <--- Added ()
+                    if (ri->endTick() <= tickStart) { ++ri; break; }
                 }
                 ri_start = ri;
 
@@ -502,7 +518,6 @@ static void PaintChunkRange(int chunkIdx, uint32_t tickStart, uint32_t tickEnd)
                     if (px1 <= px0) px1 = px0 + 1;
 
                     if (px0 < px1 && px0 < W) {
-                        if (px1 > W) px1 = W;
                         int y = (PIX_H - 1) - (int)n.note;
                         if ((unsigned)y < (unsigned)PIX_H) {
                             Color col = GetTrackColorPFA((int)t, n.channel);
@@ -527,7 +542,7 @@ static void PaintChunkRange(int chunkIdx, uint32_t tickStart, uint32_t tickEnd)
         }
     }
     else {
-        // ---- TRACK LAYER: Track-Priority Layering ----
+        // ---- TRACK LAYER ----
         for (size_t t = 0; t < g_tracks->size(); ++t) {
             if (g_paintCancel.load(std::memory_order_relaxed)) return;
             const auto& track = (*g_tracks)[t];
@@ -540,7 +555,7 @@ static void PaintChunkRange(int chunkIdx, uint32_t tickStart, uint32_t tickEnd)
             int backLimit = 0;
             while (ri != track.notes.begin() && backLimit < 2000) {
                 --ri; backLimit++;
-                if (ri->endTick() <= tickStart) { ++ri; break; }  // <-- Added ()
+                if (ri->endTick() <= tickStart) { ++ri; break; }
             }
             ri_start = ri;
 
@@ -566,7 +581,6 @@ static void PaintChunkRange(int chunkIdx, uint32_t tickStart, uint32_t tickEnd)
                     if (px1 <= px0) px1 = px0 + 1;
 
                     if (px0 < px1 && px0 < W) {
-                        if (px1 > W) px1 = W;
                         int y = (PIX_H - 1) - (int)n.note;
                         if ((unsigned)y < (unsigned)PIX_H) {
                             Color col = GetTrackColorPFA((int)t, n.channel);
@@ -585,7 +599,7 @@ static void PaintChunkRange(int chunkIdx, uint32_t tickStart, uint32_t tickEnd)
         }
     }
 
-    // ---- Rounded Notes: encode real edge-distance into the alpha channel ---
+    // ---- Clean, Symmetric, Smooth Rounded Note End-Caps ----
     if (roundNotes) {
         struct RoundBlock { int px0, px1; bool leftClip, rightClip; };
         thread_local std::vector<RoundBlock> rowBlocks[128];
@@ -593,8 +607,7 @@ static void PaintChunkRange(int chunkIdx, uint32_t tickStart, uint32_t tickEnd)
 
         for (int y = 0; y < PIX_H; ++y) {
             auto& runs = rowRuns[y];
-            if (runs.empty()) continue;
-            if (runs.size() > ROUND_ROW_SAFETY_CAP) continue; 
+            if (runs.empty() || runs.size() > ROUND_ROW_SAFETY_CAP) continue;
             std::sort(runs.begin(), runs.end(),
                 [](const NoteRun& a, const NoteRun& b) { return a.px0 < b.px0; });
 
@@ -603,61 +616,56 @@ static void PaintChunkRange(int chunkIdx, uint32_t tickStart, uint32_t tickEnd)
                 size_t j = i;
                 int blockPx0 = runs[i].px0;
                 int blockPx1 = runs[i].px1;
-                bool leftClip = runs[i].clipLeft;
+                bool leftClip  = runs[i].clipLeft;
+                bool rightClip = runs[i].clipRight; // owner of the current right edge, updated below
                 while (j + 1 < runs.size() && runs[j + 1].px0 <= blockPx1 + 1) {
                     ++j;
-                    if (runs[j].px1 > blockPx1) blockPx1 = runs[j].px1;
+                    // Only the run that actually extends the block's right edge may
+                    // supply rightClip. Previously this used runs[j] unconditionally,
+                    // so a short note nested inside (or trailing behind) a longer
+                    // overlapping note could steal the cap flag and force a rounded
+                    // cap in the middle of a still-continuing note -- the "many
+                    // overlapped notes" seam artifact.
+                    if (runs[j].px1 > blockPx1) {
+                        blockPx1  = runs[j].px1;
+                        rightClip = runs[j].clipRight;
+                    }
                 }
-                bool rightClip = runs[j].clipRight;
                 rowBlocks[y].push_back({ blockPx0, blockPx1, leftClip, rightClip });
                 i = j + 1;
             }
         }
-        auto rowHasOverlap = [&](int y, int qpx0, int qpx1) -> bool {
-            if (y < 0 || y >= PIX_H) return false;
-            auto& blocks = rowBlocks[y];
-            if (blocks.empty()) return false;
-            auto it = std::upper_bound(blocks.begin(), blocks.end(), qpx1 - 1,
-                [](int value, const RoundBlock& b) { return value < b.px0; });
-            if (it == blocks.begin()) return false;
-            --it;
-            return it->px0 < qpx1 && it->px1 > qpx0;
-        };
 
         for (int y = 0; y < PIX_H; ++y) {
             for (auto& blk : rowBlocks[y]) {
                 if (blk.px1 <= blk.px0) continue;
                 uint32_t* row = rowColors[y].data();
                 int cap = std::min(ROUND_CAP_TEXELS, std::max(1, (blk.px1 - blk.px0) / 2));
+
                 if (!blk.leftClip) {
-                    bool topExp = !rowHasOverlap(y - 1, blk.px0, blk.px0 + cap);
-                    bool botExp = !rowHasOverlap(y + 1, blk.px0, blk.px0 + cap);
-                    if (topExp || botExp) {
-                        uint32_t band = (topExp && botExp) ? 0u : (botExp ? 1u : 2u);
-                        uint32_t bandBase = band * (uint32_t)ROUND_CAP_TEXELS;
-                        for (int k = 0; k < cap; ++k) {
-                            uint32_t rgb = row[blk.px0 + k] & 0x00FFFFFFu;
-                            uint32_t code = bandBase + (uint32_t)(k + 1);
-                            row[blk.px0 + k] = rgb | (code << 24);
+                    for (int k = 0; k < cap; ++k) {
+                        int px = blk.px0 + k;
+                        if (px >= 0 && px < W) {
+                            uint32_t rgb = row[px] & 0x00FFFFFFu;
+                            uint32_t code = (uint32_t)(k + 1); // 1..cap: Left cap
+                            row[px] = rgb | (code << 24);
                         }
                     }
                 }
                 if (!blk.rightClip) {
-                    bool topExp = !rowHasOverlap(y - 1, blk.px1 - cap, blk.px1);
-                    bool botExp = !rowHasOverlap(y + 1, blk.px1 - cap, blk.px1);
-                    if (topExp || botExp) {
-                        uint32_t band = (topExp && botExp) ? 0u : (botExp ? 1u : 2u);
-                        uint32_t bandBase = band * (uint32_t)ROUND_CAP_TEXELS;
-                        for (int k = 0; k < cap; ++k) {
-                            uint32_t rgb = row[blk.px1 - 1 - k] & 0x00FFFFFFu;
-                            uint32_t code = bandBase + (uint32_t)(k + 1);
-                            row[blk.px1 - 1 - k] = rgb | (code << 24);
+                    for (int k = 0; k < cap; ++k) {
+                        int px = blk.px1 - 1 - k;
+                        if (px >= 0 && px < W) {
+                            uint32_t rgb = row[px] & 0x00FFFFFFu;
+                            uint32_t code = (uint32_t)(ROUND_CAP_TEXELS + k + 1); // > cap: Right cap
+                            row[px] = rgb | (code << 24);
                         }
                     }
                 }
             }
         }
     }
+
     std::lock_guard<std::mutex> lk(g_pixBufMtx);
     for (int y = 0; y < PIX_H; ++y) {
         uint32_t* dst = g_pixBuf.data() + (size_t)y * g_texW + base;
@@ -839,11 +847,11 @@ void DrawStreamingVisualizerNotes(
             std::this_thread::yield();
         }
 
-        g_windowOffsetChunks = 0;
-        g_bufOriginTick = (uint32_t)leftTick;
+        g_windowOffsetChunks = (uint64_t)((double)leftTick / g_ticksPerChunkExact);
+        g_bufOriginTick = GetChunkTick(g_windowOffsetChunks);
         for (int i = 0; i < g_numChunks; ++i) {
             g_chunkPainted[i] = false;
-            g_chunkOriginTick[i] = ExactChunkOrigin(g_bufOriginTick, i);
+            g_chunkOriginTick[i] = GetChunkTick(g_windowOffsetChunks + (uint64_t)i);
         }
 
         g_paintCancel.store(false, std::memory_order_release);
@@ -851,8 +859,8 @@ void DrawStreamingVisualizerNotes(
             std::lock_guard<std::mutex> lk(g_pixBufMtx);
             std::memset(g_pixBuf.data(), 0, g_pixBuf.size() * sizeof(uint32_t));
         }
-        uint32_t c0ts = GetChunkStartTick(0, g_bufOriginTick, 0);
-        uint32_t c0te = GetChunkEndTick(0, g_bufOriginTick, 0);
+        uint32_t c0ts = GetChunkStartTick(0, g_windowOffsetChunks);
+        uint32_t c0te = GetChunkEndTick(0, g_windowOffsetChunks);
         PaintChunkRange(0, c0ts, c0te);
         g_chunkPainted[0] = true;
         {
@@ -860,8 +868,8 @@ void DrawStreamingVisualizerNotes(
             UpdateTexture(g_tex, g_pixBuf.data());
         }
         for (int nc = 1; nc < g_numChunks; ++nc) {
-            uint32_t cts = GetChunkStartTick(nc, g_bufOriginTick, 0);
-            uint32_t cte = GetChunkEndTick(nc, g_bufOriginTick, 0);
+            uint32_t cts = GetChunkStartTick(nc, g_windowOffsetChunks);
+            uint32_t cte = GetChunkEndTick(nc, g_windowOffsetChunks);
             EnqueueChunk(nc, cts, cte, false);
         }
     }
@@ -872,7 +880,7 @@ void DrawStreamingVisualizerNotes(
             UpdateTexture(g_tex, g_pixBuf.data());
         }
 
-        // ---- SMOOTH SLIDING WINDOW SHIFT ----
+        // ---- SMOOTH SLIDING WINDOW SHIFT (ZERO 1-PIXEL DRIFT) ----
         if (leftTick >= g_chunkOriginTick[1]) {
             g_paintCancel.store(true, std::memory_order_release);
             {
@@ -895,12 +903,13 @@ void DrawStreamingVisualizerNotes(
                 }
             }
 
+            g_windowOffsetChunks++;
             g_bufOriginTick = g_chunkOriginTick[1];
             for (int i = 0; i < g_numChunks - 1; ++i) {
                 g_chunkOriginTick[i] = g_chunkOriginTick[i + 1];
                 g_chunkPainted[i]    = g_chunkPainted[i + 1];
             }
-            g_chunkOriginTick[g_numChunks - 1] = ExactChunkOrigin(g_bufOriginTick, g_numChunks - 1);
+            g_chunkOriginTick[g_numChunks - 1] = GetChunkTick(g_windowOffsetChunks + (uint64_t)(g_numChunks - 1));
             g_chunkPainted[g_numChunks - 1]    = false;
 
             UpdateTexture(g_tex, g_pixBuf.data());
@@ -909,8 +918,8 @@ void DrawStreamingVisualizerNotes(
 
             for (int c = 0; c < g_numChunks; ++c) {
                 if (!g_chunkPainted[c]) {
-                    uint32_t ts = GetChunkStartTick(c, g_bufOriginTick, 0);
-                    uint32_t te = GetChunkEndTick(c, g_bufOriginTick, 0);
+                    uint32_t ts = GetChunkStartTick(c, g_windowOffsetChunks);
+                    uint32_t te = GetChunkEndTick(c, g_windowOffsetChunks);
                     EnqueueChunk(c, ts, te, false);
                 }
             }
@@ -952,9 +961,11 @@ void DrawStreamingVisualizerNotes(
                 float capTexels        = (float)ROUND_CAP_TEXELS;
                 float texelToScreenPxX = (srcRec.width > 0.f) ? (dstRec.width / srcRec.width) : 1.0f;
                 float rowHeightPx      = dstRec.height / (float)PIX_H;
+                float tw               = (float)g_texW;
                 SetShaderValue(g_roundShader, g_roundCapTexelsLoc,   &capTexels,        SHADER_UNIFORM_FLOAT);
                 SetShaderValue(g_roundShader, g_roundTexelToPxXLoc,  &texelToScreenPxX, SHADER_UNIFORM_FLOAT);
                 SetShaderValue(g_roundShader, g_roundRowHeightPxLoc, &rowHeightPx,      SHADER_UNIFORM_FLOAT);
+                SetShaderValue(g_roundShader, g_roundTexWidthLoc,    &tw,               SHADER_UNIFORM_FLOAT);
                 BeginShaderMode(g_roundShader);
             }
 
@@ -2000,7 +2011,7 @@ int main(int argc, char* argv[]) {
 		.onSeek  = [](int64_t targetMicros) {
 		g_AudioEngine.SeekAbsolute((uint64_t)targetMicros);
 	},});
-    uint32_t frameupdate = 0;
+    uint64_t frameupdate = 0;
     uint16_t ppq = 480;
     uint32_t currentTempo = MidiTiming::DEFAULT_TEMPO_MICROSECONDS;
 	uint32_t g_totalTicks = 0;
@@ -2448,7 +2459,7 @@ int main(int argc, char* argv[]) {
 				if (!GetGlobalMidiEvents().empty()) {
 					g_totalTicks = GetGlobalMidiEvents().back().tick;
 				}
-				if (frameupdate % 60 == 0) {
+				if (frameupdate % 15 == 0) {
 					double curSec    = TicksToSeconds(currentVisualizerTick);
 					double totalSec  = TicksToSeconds(g_totalTicks);   
 					uint64_t curUs   = (uint64_t)(curSec  * 1'000'000.0);

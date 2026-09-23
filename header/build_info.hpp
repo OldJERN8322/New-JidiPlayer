@@ -1,2 +1,2 @@
 #pragma once
-#define BUILD_NUMBER 1196
+#define BUILD_NUMBER 1232

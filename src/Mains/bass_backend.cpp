@@ -1,6 +1,5 @@
 #ifdef _WIN32
 
-// Prevent Windows GDI, USER, and Sound API name collisions with Raylib
 #define NOGDI
 #define NOUSER
 #define WIN32_LEAN_AND_MEAN
@@ -9,7 +8,6 @@
 
 #include <windows.h>
 
-// Undefine Windows macros that conflict with Raylib symbols
 #ifdef PlaySound
 #  undef PlaySound
 #endif
@@ -31,7 +29,6 @@
 #include <cmath>
 #include <cstring>
 #include <iostream>
-#include <random>
 #include <vector>
 #include <thread>
 #include <mutex>
@@ -51,7 +48,7 @@
 #  define BASS_MIDI_EVENTS_RAW       0x10000
 #endif
 
-static constexpr DWORD kDecodeChunk = 1920u;
+static constexpr DWORD kDecodeChunk = 1024u;
 
 struct BassPreRenderEngine::Impl {
     bool        initialized  = false;
@@ -60,6 +57,7 @@ struct BassPreRenderEngine::Impl {
 
     HSTREAM     midiStream   = 0;
     HSTREAM     pushStream   = 0;
+    HSTREAM     decStream    = 0; // Live reference for in-place voice/font updates
 
     std::vector<SoundFontEntry> fonts;
     mutable std::mutex          fontMutex;
@@ -72,9 +70,10 @@ struct BassPreRenderEngine::Impl {
     std::atomic<bool>         prError{false};
     std::atomic<bool>         prSeekFlush{false};
     
-    // Dynamic Rebuild Cache
-    std::vector<MidiEvent>    cachedEvents;
-    int                       cachedPpq = 480;
+    // Memory-saver: Pointers to external events. ZERO duplicate array cloning!
+    const MidiEvent*          rawEvents = nullptr;
+    size_t                    rawEventCount = 0;
+    uint16_t                  cachedPpq = 480;
     uint32_t                  cachedInitialTempo = 500000;
     uint64_t                  cachedTotalMicros = 0;
     float                     playbackSpeed = 1.0f;
@@ -82,7 +81,11 @@ struct BassPreRenderEngine::Impl {
     std::atomic<bool>         prNeedsRebuild{false};
     std::atomic<bool>         prNeedsResize{false};
 
-    // Circular Ring Buffer logic
+    // Compact analytical tempo map (Occupies only a few KB for 28M notes)
+    std::vector<TempoPoint>   tempoMap;
+    mutable std::mutex        tempoMutex;
+
+    // Circular Ring Buffer
     std::vector<float>        pcm;
     mutable std::mutex        pcmMutex;
     std::condition_variable   pcmCV;
@@ -97,6 +100,67 @@ struct BassPreRenderEngine::Impl {
     // Spectator Audio Stream
     HSTREAM     spectatorStream = 0;
     std::string spectatorFilePath;
+
+    void BuildTempoMap() {
+        std::lock_guard<std::mutex> lk(tempoMutex);
+        tempoMap.clear();
+
+        if (!rawEvents || rawEventCount == 0) return;
+
+        for (size_t i = 0; i < rawEventCount; ++i) {
+            const auto& ev = rawEvents[i];
+            if (static_cast<EventType>(ev.type) == EventType::TEMPO) {
+                TempoPoint tp;
+                tp.tick = ev.tick;
+                tp.tempoMicros = ev.getTempo() & 0x00FFFFFF;
+                tempoMap.push_back(tp);
+            }
+        }
+
+        std::stable_sort(tempoMap.begin(), tempoMap.end(),
+            [](const TempoPoint& a, const TempoPoint& b) { return a.tick < b.tick; });
+
+        if (tempoMap.empty() || tempoMap[0].tick != 0) {
+            TempoPoint pt0{};
+            pt0.tick = 0;
+            pt0.tempoMicros = cachedInitialTempo > 0 ? (cachedInitialTempo & 0x00FFFFFF) : 500000;
+            tempoMap.insert(tempoMap.begin(), pt0);
+        }
+
+        double accumSecs = 0.0;
+        double ppqVal = cachedPpq > 0 ? (double)cachedPpq : 480.0;
+
+        for (size_t i = 0; i < tempoMap.size(); ++i) {
+            tempoMap[i].startSecs = accumSecs;
+            tempoMap[i].startMicros = (uint64_t)(accumSecs * 1000000.0);
+            if (i + 1 < tempoMap.size()) {
+                double deltaTicks = (tempoMap[i + 1].tick >= tempoMap[i].tick)
+                                      ? (double)(tempoMap[i + 1].tick - tempoMap[i].tick) : 0.0;
+                accumSecs += (deltaTicks * ((double)tempoMap[i].tempoMicros / 1000000.0)) / ppqVal;
+            }
+        }
+
+        TempoPoint sentinel{};
+        sentinel.tick = UINT32_MAX;
+        sentinel.tempoMicros = tempoMap.back().tempoMicros;
+        sentinel.startSecs = 1e100;
+        sentinel.startMicros = UINT64_MAX;
+        tempoMap.push_back(sentinel);
+    }
+    
+    double TickToSeconds(uint32_t tick) const {
+        std::lock_guard<std::mutex> lk(tempoMutex);
+        if (tempoMap.empty()) return 0.0;
+        auto it = std::upper_bound(tempoMap.begin(), tempoMap.end(), tick,
+            [](uint32_t val, const TempoPoint& pt) { return val < pt.tick; });
+        if (it == tempoMap.begin()) return 0.0;
+        const auto& pt = *(it - 1);
+        
+        double deltaTick = (tick >= pt.tick) ? (double)(tick - pt.tick) : 0.0;
+        double ppqVal = cachedPpq > 0 ? (double)cachedPpq : 480.0;
+        
+        return pt.startSecs + (deltaTick * ((double)pt.tempoMicros / 1000000.0)) / ppqVal;
+    }
 
     bool MakeStream(DWORD flags) {
         if (midiStream) { BASS_StreamFree(midiStream); midiStream = 0; }
@@ -123,7 +187,12 @@ struct BassPreRenderEngine::Impl {
             bfont.bank   = (fe.bank < 0) ? 0 : fe.bank;
             active.push_back(bfont);
         }
-        BASS_MIDI_StreamSetFonts(midiStream, active.empty() ? nullptr : active.data(), (DWORD)active.size());
+        if (midiStream) {
+            BASS_MIDI_StreamSetFonts(midiStream, active.empty() ? nullptr : active.data(), (DWORD)active.size());
+        }
+        if (decStream) {
+            BASS_MIDI_StreamSetFonts(decStream, active.empty() ? nullptr : active.data(), (DWORD)active.size());
+        }
     }
 
     bool LoadFont(SoundFontEntry& fe) {
@@ -153,7 +222,6 @@ struct BassPreRenderEngine::Impl {
             BASS_StreamFree(spectatorStream);
             spectatorStream = 0;
         }
-        
         spectatorStream = BASS_StreamCreateFile(FALSE, path.c_str(), 0, 0, BASS_SAMPLE_FLOAT);
         if (!spectatorStream) {
             std::cerr << "[BassEngine] Failed to load Spectator Audio: " << BASS_ErrorGetCode() << "\n";
@@ -263,13 +331,13 @@ bool BassPreRenderEngine::IsInitialized() const {
 
 void BassPreRenderEngine::ApplyConfig(const BassConfig& cfg) {
     if (!impl) return;
-    bool modeChanged   = (cfg.mode    != impl->cfg.mode);
-    bool voiceChanged  = (cfg.voices  != impl->cfg.voices);
+    bool modeChanged   = (cfg.mode != impl->cfg.mode);
+    bool voiceChanged  = (cfg.voices != impl->cfg.voices);
     impl->cfg = cfg;
 
     if (impl->initialized) {
-        if (impl->midiStream && voiceChanged) {
-            BASS_ChannelSetAttribute(impl->midiStream, BASS_ATTRIB_MIDI_VOICES, (float)cfg.voices);
+        if (voiceChanged) {
+            SetVoices(cfg.voices); // In-place update
         }
         if (modeChanged && cfg.mode == AudioMode::BassMIDI_RT) {
             impl->MakeStream(0);
@@ -294,19 +362,21 @@ void BassPreRenderEngine::SetMode(AudioMode m) {
     }
 }
 
+// In-place voice update (Zero stream rebuild!)
 void BassPreRenderEngine::SetVoices(int v) {
     if (!impl) return;
     impl->cfg.voices = std::clamp(v, 1, 262144);
-    if (impl->cfg.mode == AudioMode::BassMIDI_PreRender && impl->prRunning.load()) {
-        impl->prNeedsRebuild.store(true);
-        impl->pcmCV.notify_all();
-    } else if (impl->midiStream) {
+    if (impl->midiStream) {
         BASS_ChannelSetAttribute(impl->midiStream, BASS_ATTRIB_MIDI_VOICES, (float)impl->cfg.voices);
+    }
+    if (impl->decStream) {
+        BASS_ChannelSetAttribute(impl->decStream, BASS_ATTRIB_MIDI_VOICES, (float)impl->cfg.voices);
     }
 }
 
 void BassPreRenderEngine::SetVelocityIgnore(uint8_t v) { 
     if (!impl) return;
+    if (impl->cfg.velocityIgnore == v) return;
     impl->cfg.velocityIgnore = v; 
     if (impl->cfg.mode == AudioMode::BassMIDI_PreRender && impl->prRunning.load()) {
         impl->prNeedsRebuild.store(true);
@@ -316,6 +386,7 @@ void BassPreRenderEngine::SetVelocityIgnore(uint8_t v) {
 
 void BassPreRenderEngine::SetSfxEnabled(bool on) { 
     if (!impl) return;
+    if (impl->cfg.sfxEnabled == on) return;
     impl->cfg.sfxEnabled = on; 
     if (impl->cfg.mode == AudioMode::BassMIDI_PreRender && impl->prRunning.load()) {
         impl->prNeedsRebuild.store(true);
@@ -333,6 +404,7 @@ void BassPreRenderEngine::SetPlaybackSpeed(float speed) {
     }
 }
 
+// In-place buffer resize (Zero stream rebuild!)
 void BassPreRenderEngine::SetPreRenderBufferSec(float sec) { 
     if (!impl) return;
     float old = impl->cfg.preRenderBufferSec;
@@ -347,6 +419,7 @@ void BassPreRenderEngine::SetLowBufferMode(bool on) { if (impl) impl->cfg.lowBuf
 
 AudioMode BassPreRenderEngine::GetActiveMode() const { return impl ? impl->cfg.mode : AudioMode::KDMAPI; }
 
+// SoundFont updates directly on live streams (Zero stream rebuild!)
 bool BassPreRenderEngine::AddSoundFont(const std::string& path) {
     if (!impl) return false;
     SoundFontEntry fe;
@@ -358,12 +431,7 @@ bool BassPreRenderEngine::AddSoundFont(const std::string& path) {
     }
     std::lock_guard<std::mutex> lk(impl->fontMutex);
     impl->fonts.push_back(std::move(fe));
-    if (impl->cfg.mode == AudioMode::BassMIDI_PreRender && impl->prRunning.load()) {
-        impl->prNeedsRebuild.store(true);
-        impl->pcmCV.notify_all();
-    } else if (impl->midiStream) {
-        impl->ApplyFontsLocked(); 
-    }
+    impl->ApplyFontsLocked(); 
     return true;
 }
 
@@ -373,12 +441,7 @@ void BassPreRenderEngine::RemoveSoundFont(size_t index) {
     if (index >= impl->fonts.size()) return;
     impl->UnloadFont(impl->fonts[index]);
     impl->fonts.erase(impl->fonts.begin() + (ptrdiff_t)index);
-    if (impl->cfg.mode == AudioMode::BassMIDI_PreRender && impl->prRunning.load()) {
-        impl->prNeedsRebuild.store(true);
-        impl->pcmCV.notify_all();
-    } else if (impl->midiStream) {
-        impl->ApplyFontsLocked(); 
-    }
+    impl->ApplyFontsLocked(); 
 }
 
 void BassPreRenderEngine::MoveSoundFontUp(size_t index) {
@@ -386,12 +449,7 @@ void BassPreRenderEngine::MoveSoundFontUp(size_t index) {
     std::lock_guard<std::mutex> lk(impl->fontMutex);
     if (index >= impl->fonts.size()) return;
     std::swap(impl->fonts[index], impl->fonts[index - 1]);
-    if (impl->cfg.mode == AudioMode::BassMIDI_PreRender && impl->prRunning.load()) {
-        impl->prNeedsRebuild.store(true);
-        impl->pcmCV.notify_all();
-    } else if (impl->midiStream) {
-        impl->ApplyFontsLocked(); 
-    }
+    impl->ApplyFontsLocked(); 
 }
 
 void BassPreRenderEngine::MoveSoundFontDown(size_t index) {
@@ -399,27 +457,15 @@ void BassPreRenderEngine::MoveSoundFontDown(size_t index) {
     std::lock_guard<std::mutex> lk(impl->fontMutex);
     if (index + 1 >= impl->fonts.size()) return;
     std::swap(impl->fonts[index], impl->fonts[index + 1]);
-    if (impl->cfg.mode == AudioMode::BassMIDI_PreRender && impl->prRunning.load()) {
-        impl->prNeedsRebuild.store(true);
-        impl->pcmCV.notify_all();
-    } else if (impl->midiStream) {
-        impl->ApplyFontsLocked(); 
-    }
+    impl->ApplyFontsLocked(); 
 }
 
 void BassPreRenderEngine::SetSoundFontEnabled(size_t index, bool on) {
     if (!impl) return;
-    {
-        std::lock_guard<std::mutex> lk(impl->fontMutex);
-        if (index >= impl->fonts.size()) return;
-        impl->fonts[index].enabled = on;
-    }
-    if (impl->cfg.mode == AudioMode::BassMIDI_PreRender && impl->prRunning.load()) {
-        impl->prNeedsRebuild.store(true);
-        impl->pcmCV.notify_all();
-    } else if (impl->midiStream) {
-        impl->ApplyFontsLocked(); 
-    }
+    std::lock_guard<std::mutex> lk(impl->fontMutex);
+    if (index >= impl->fonts.size()) return;
+    impl->fonts[index].enabled = on;
+    impl->ApplyFontsLocked(); 
 }
 
 const std::vector<SoundFontEntry>& BassPreRenderEngine::GetSoundFonts() const {
@@ -431,29 +477,26 @@ void BassPreRenderEngine::ReloadAllSoundFonts() {
     if (!impl) return;
     std::lock_guard<std::mutex> lk(impl->fontMutex);
     for (auto& fe : impl->fonts) impl->LoadFont(fe);
-    if (impl->cfg.mode == AudioMode::BassMIDI_PreRender && impl->prRunning.load()) {
-        impl->prNeedsRebuild.store(true);
-        impl->pcmCV.notify_all();
-    } else if (impl->midiStream) {
-        impl->ApplyFontsLocked(); 
-    }
+    impl->ApplyFontsLocked(); 
 }
 
+// Zero-copy start: accepts direct pointer to external events (Saves 1.2+ GB RAM!)
 void BassPreRenderEngine::StartPreRender(const void* rawEvents, size_t eventCount, int ppq, uint32_t initialTempo, uint64_t totalMicros) {
     if (!impl || impl->cfg.mode != AudioMode::BassMIDI_PreRender) return;
     CancelPreRender();
 
-    const MidiEvent* evPtr = static_cast<const MidiEvent*>(rawEvents);
-    impl->cachedEvents.assign(evPtr, evPtr + eventCount);
-    impl->cachedPpq = ppq;
-    impl->cachedInitialTempo = initialTempo;
+    impl->rawEvents = static_cast<const MidiEvent*>(rawEvents);
+    impl->rawEventCount = eventCount;
+    impl->cachedPpq = (uint16_t)std::clamp(ppq, 1, 65535);
+    impl->cachedInitialTempo = initialTempo & 0x00FFFFFF;
     impl->cachedTotalMicros = totalMicros;
     impl->lastRenderedSpeed = impl->playbackSpeed;
+
+    impl->BuildTempoMap();
 
     const uint32_t sr = impl->cfg.sampleRate;
     DWORD device = BASS_GetDevice(); 
 
-    // Setup Ring Buffer
     {
         std::lock_guard<std::mutex> lk(impl->pcmMutex);
         size_t bufferSize = (size_t)(impl->cfg.preRenderBufferSec * sr * 2); 
@@ -483,190 +526,129 @@ void BassPreRenderEngine::StartPreRender(const void* rawEvents, size_t eventCoun
         BASS_SetDevice(device);
 
         auto buildStream = [&]() -> HSTREAM {
-            const uint8_t velIgnore  = impl->cfg.velocityIgnore;
-            const bool    sfxEnabled = impl->cfg.sfxEnabled;
-            const float   speed      = impl->playbackSpeed;
-
-            auto writeVlq = [](std::vector<uint8_t>& buf, uint32_t v) {
-                uint8_t tmp[4]; int n = 0;
-                do { tmp[n++] = static_cast<uint8_t>(v & 0x7F); v >>= 7; } while (v);
-                for (int i = n - 1; i >= 0; --i) buf.push_back(tmp[i] | (i ? 0x80u : 0u));
-            };
-
-            std::vector<uint8_t> trackData;
-            trackData.reserve(impl->cachedEvents.size() * 4);
-
-            writeVlq(trackData, 0);
-            trackData.push_back(0xFF); trackData.push_back(0x51); trackData.push_back(0x03);
-            uint32_t initialT = (uint32_t)(impl->cachedInitialTempo / speed);
-            trackData.push_back(static_cast<uint8_t>((initialT >> 16) & 0xFF));
-            trackData.push_back(static_cast<uint8_t>((initialT >>  8) & 0xFF));
-            trackData.push_back(static_cast<uint8_t>( initialT        & 0xFF));
-
-            uint32_t lastWrittenTick = 0;
-            for (const auto& ev : impl->cachedEvents) {
-                auto et = static_cast<EventType>(ev.type);
-                bool skip = false;
-                if (et == EventType::NOTE_ON) {
-                    uint8_t vel = ev.getVelocity();
-                    if (vel > 0 && vel <= velIgnore) skip = true;
-                } else if (!sfxEnabled) {
-                    if (et == EventType::CC || et == EventType::PITCH_BEND || et == EventType::PROGRAM_CHANGE || et == EventType::CHANNEL_PRESSURE) skip = true;
-                }
-
-                if (skip) continue;
-
-                uint32_t delta = (ev.tick >= lastWrittenTick) ? (ev.tick - lastWrittenTick) : 0;
-                lastWrittenTick = std::max(lastWrittenTick, ev.tick);
-
-                if (et == EventType::TEMPO) {
-                    uint32_t t = (uint32_t)(ev.getTempo() / speed);
-                    writeVlq(trackData, delta);
-                    trackData.push_back(0xFF); trackData.push_back(0x51); trackData.push_back(0x03);
-                    trackData.push_back((uint8_t)((t >> 16) & 0xFF));
-                    trackData.push_back((uint8_t)((t >>  8) & 0xFF));
-                    trackData.push_back((uint8_t)( t        & 0xFF));
-                } else if (et == EventType::NOTE_ON) {
-                    writeVlq(trackData, delta);
-                    trackData.push_back(static_cast<uint8_t>(0x90 | ev.channel));
-                    trackData.push_back(ev.getNote());
-                    trackData.push_back(ev.getVelocity());
-                } else if (et == EventType::NOTE_OFF) {
-                    writeVlq(trackData, delta);
-                    trackData.push_back(static_cast<uint8_t>(0x80 | ev.channel));
-                    trackData.push_back(ev.getNote());
-                    trackData.push_back(ev.getVelocity());
-                } else if (et == EventType::CC) {
-                    writeVlq(trackData, delta);
-                    trackData.push_back(static_cast<uint8_t>(0xB0 | ev.channel));
-                    trackData.push_back(ev.getCCController());
-                    trackData.push_back(ev.getCCValue());
-                } else if (et == EventType::PITCH_BEND) {
-                    writeVlq(trackData, delta);
-                    trackData.push_back(static_cast<uint8_t>(0xE0 | ev.channel));
-                    trackData.push_back(ev.getPitchBendLSB());
-                    trackData.push_back(ev.getPitchBendMSB());
-                } else if (et == EventType::PROGRAM_CHANGE) {
-                    writeVlq(trackData, delta);
-                    trackData.push_back(static_cast<uint8_t>(0xC0 | ev.channel));
-                    trackData.push_back(ev.getValue());
-                } else if (et == EventType::SYSEX) {
-                    const auto& sdata = GetSysExData(ev.getValue());
-                    if (sdata.size() > 1 && sdata[0] == 0xF0) {
-                        writeVlq(trackData, delta);
-                        trackData.push_back(0xF0);
-                        writeVlq(trackData, (uint32_t)(sdata.size() - 1));
-                        trackData.insert(trackData.end(), sdata.begin() + 1, sdata.end());
-                    }
-                }
-            }
-
-            // Append silent EOT padding
-            {
-                uint32_t lastTempo = impl->cachedInitialTempo;
-                for (const auto& ev : impl->cachedEvents)
-                    if (static_cast<EventType>(ev.type) == EventType::TEMPO)
-                        lastTempo = ev.getTempo();
-
-                double secsPerTick = (lastTempo / 1000000.0) / impl->cachedPpq;
-                uint32_t tailTicks = (secsPerTick > 0.0)
-                    ? (uint32_t)(3.0 / secsPerTick)
-                    : (impl->cachedPpq * 6);
-
-                for (uint8_t ch = 0; ch < 16; ++ch) {
-                    writeVlq(trackData, 0); trackData.push_back(0xB0 | ch); trackData.push_back(123); trackData.push_back(0);
-                    writeVlq(trackData, 0); trackData.push_back(0xB0 | ch); trackData.push_back(64);  trackData.push_back(0);
-                }
-                writeVlq(trackData, 0); trackData.push_back(0xBF); trackData.push_back(7); trackData.push_back(0);
-                writeVlq(trackData, 0); trackData.push_back(0x9F); trackData.push_back(60); trackData.push_back(1);
-                writeVlq(trackData, tailTicks);
-                trackData.push_back(0x8F); trackData.push_back(60); trackData.push_back(0);
-                writeVlq(trackData, 0);
-                trackData.push_back(0xFF); trackData.push_back(0x2F); trackData.push_back(0x00); 
-            }
-
-            std::vector<uint8_t> midiFile;
-            midiFile.reserve(14 + 8 + trackData.size());
-            const uint8_t hdr[] = { 'M','T','h','d', 0,0,0,6, 0,0, 0,1, (uint8_t)((impl->cachedPpq >> 8) & 0xFF), (uint8_t)(impl->cachedPpq & 0xFF) };
-            midiFile.insert(midiFile.end(), std::begin(hdr), std::end(hdr));
-
-            uint32_t tlen = static_cast<uint32_t>(trackData.size());
-            const uint8_t tkhdr[] = { 'M','T','r','k', (uint8_t)((tlen >> 24) & 0xFF), (uint8_t)((tlen >> 16) & 0xFF), (uint8_t)((tlen >>  8) & 0xFF), (uint8_t)(tlen & 0xFF) };
-            midiFile.insert(midiFile.end(), std::begin(tkhdr), std::end(tkhdr));
-            midiFile.insert(midiFile.end(), trackData.begin(), trackData.end());
-
-            HSTREAM s = BASS_MIDI_StreamCreateFile(TRUE, midiFile.data(), 0, static_cast<QWORD>(midiFile.size()), BASS_STREAM_DECODE | BASS_SAMPLE_FLOAT, sr);
+            HSTREAM s = BASS_MIDI_StreamCreate(16, BASS_STREAM_DECODE | BASS_SAMPLE_FLOAT, sr);
             if (s) {
                 BASS_ChannelSetAttribute(s, BASS_ATTRIB_MIDI_VOICES, static_cast<float>(impl->cfg.voices));
                 std::lock_guard<std::mutex> lk(impl->fontMutex);
-                std::vector<BASS_MIDI_FONT> active;
-                for (auto& fe : impl->fonts) {
-                    if (!fe.enabled || !fe.handle) continue;
-                    BASS_MIDI_FONT bf{};
-                    bf.font   = static_cast<HSOUNDFONT>(fe.handle);
-                    bf.preset = fe.preset;
-                    bf.bank   = (fe.bank < 0) ? 0 : fe.bank;
-                    active.push_back(bf);
-                }
-                BASS_MIDI_StreamSetFonts(s, active.empty() ? nullptr : active.data(), static_cast<DWORD>(active.size()));
+                impl->decStream = s;
+                impl->ApplyFontsLocked();
             }
             return s;
         };
 
-        HSTREAM decStream = buildStream();
-        if (!decStream) {
+        HSTREAM localDec = buildStream();
+        if (!localDec) {
             std::lock_guard<std::mutex> lk(impl->prMsgMutex);
-            impl->prErrorMsg = "BASS_MIDI_StreamCreateFile failed: " + std::to_string(BASS_ErrorGetCode());
+            impl->prErrorMsg = "BASS_MIDI_StreamCreate failed: " + std::to_string(BASS_ErrorGetCode());
             impl->prError.store(true);
             impl->prRunning.store(false);
             return;
         }
 
-        QWORD totalBytes = BASS_ChannelGetLength(decStream, BASS_POS_BYTE);
-        if (totalBytes == (QWORD)-1) totalBytes = (QWORD)(((double)impl->cachedTotalMicros / 1000000.0 / impl->lastRenderedSpeed) * sr * 2 * sizeof(float));
+        uint64_t totalDecodedFrames = 0;
+        size_t currentEventIdx = 0;
+        bool trackEnd = false;
+        QWORD decodedBytes = 0;
+        
+        double totalSecs = impl->TickToSeconds((impl->rawEventCount > 0) ? impl->rawEvents[impl->rawEventCount - 1].tick : 0);
+        QWORD expectedTotalBytes = (QWORD)((totalSecs / impl->lastRenderedSpeed) * sr * 2 * sizeof(float));
+        expectedTotalBytes += (QWORD)(3.0 * sr * 2 * sizeof(float)); // Tail padding
+        expectedTotalBytes -= expectedTotalBytes % (2 * sizeof(float));
+        QWORD totalBytes = expectedTotalBytes;
 
         std::vector<float> chunk(kDecodeChunk / sizeof(float));
-        QWORD decoded = 0;
+        
+        auto sendEvent = [&](const MidiEvent& ev) {
+            auto et = static_cast<EventType>(ev.type);
+            bool skip = false;
+            if (et == EventType::NOTE_ON) {
+                uint8_t vel = ev.getVelocity();
+                if (vel > 0 && vel <= impl->cfg.velocityIgnore) skip = true;
+            } else if (!impl->cfg.sfxEnabled) {
+                if (et == EventType::CC || et == EventType::PITCH_BEND || et == EventType::PROGRAM_CHANGE || et == EventType::CHANNEL_PRESSURE) skip = true;
+            }
+            if (skip) return;
+
+            if (et == EventType::NOTE_ON) {
+                uint32_t msg = (0x90 | ev.channel) | (ev.getNote() << 8) | (ev.getVelocity() << 16);
+                BASS_MIDI_StreamEvents(localDec, BASS_MIDI_EVENTS_RAW, &msg, 3);
+            } else if (et == EventType::NOTE_OFF) {
+                uint32_t msg = (0x80 | ev.channel) | (ev.getNote() << 8) | (ev.getVelocity() << 16);
+                BASS_MIDI_StreamEvents(localDec, BASS_MIDI_EVENTS_RAW, &msg, 3);
+            } else if (et == EventType::CC) {
+                uint32_t msg = (0xB0 | ev.channel) | (ev.getCCController() << 8) | (ev.getCCValue() << 16);
+                BASS_MIDI_StreamEvents(localDec, BASS_MIDI_EVENTS_RAW, &msg, 3);
+            } else if (et == EventType::PITCH_BEND) {
+                uint32_t msg = (0xE0 | ev.channel) | (ev.getPitchBendLSB() << 8) | (ev.getPitchBendMSB() << 16);
+                BASS_MIDI_StreamEvents(localDec, BASS_MIDI_EVENTS_RAW, &msg, 3);
+            } else if (et == EventType::PROGRAM_CHANGE) {
+                uint32_t msg = (0xC0 | ev.channel) | (ev.getValue() << 8);
+                BASS_MIDI_StreamEvents(localDec, BASS_MIDI_EVENTS_RAW, &msg, 3);
+            } else if (et == EventType::SYSEX) {
+                const auto& sdata = GetSysExData(ev.getValue());
+                if (sdata.size() > 1 && sdata[0] == 0xF0) {
+                    BASS_MIDI_StreamEvents(localDec, BASS_MIDI_EVENTS_RAW, sdata.data(), (DWORD)sdata.size());
+                }
+            }
+        };
+
+        auto flushToTime = [&](double physicalTimeSecs) {
+            BASS_ChannelSetPosition(localDec, 0, BASS_POS_BYTE); // Force clears current buffer voices 
+            double targetVirtualSecs = physicalTimeSecs * impl->lastRenderedSpeed;
+            
+            for (currentEventIdx = 0; currentEventIdx < impl->rawEventCount; ++currentEventIdx) {
+                const auto& ev = impl->rawEvents[currentEventIdx];
+                double evVirtual = impl->TickToSeconds(ev.tick);
+                
+                // FIX 1: Make strictly less (- 1e-9) to prevent swallowing notes perfectly on the seek line
+                if (evVirtual < targetVirtualSecs - 1e-9) {
+                    auto et = static_cast<EventType>(ev.type);
+                    if (et == EventType::NOTE_ON || et == EventType::NOTE_OFF) {
+                        continue; // Protect against volume blasts (do not force queue past notes)
+                    }
+                    sendEvent(ev);
+                } else {
+                    break;
+                }
+            }
+            totalDecodedFrames = (uint64_t)(physicalTimeSecs * sr);
+            decodedBytes = totalDecodedFrames * 2 * sizeof(float);
+        };
         
         while (impl->prRunning.load()) {
             
-            // Dynamic Stream Rebuild (Settings or Speed) -> Flushes audio
             if (impl->prNeedsRebuild.exchange(false)) {
                 uint64_t currentVirtualMicros = this->GetPositionMicros(); 
                 
-                if (decStream) BASS_StreamFree(decStream);
-                decStream = buildStream();
+                if (localDec) { BASS_StreamFree(localDec); localDec = 0; impl->decStream = 0; }
+                localDec = buildStream();
                 impl->lastRenderedSpeed = impl->playbackSpeed;
 
-                if (!decStream) {
-                    impl->prError.store(true);
-                    break;
-                }
+                if (!localDec) { impl->prError.store(true); break; }
                 
-                totalBytes = BASS_ChannelGetLength(decStream, BASS_POS_BYTE);
-                if (totalBytes == (QWORD)-1) totalBytes = (QWORD)(((double)impl->cachedTotalMicros / 1000000.0 / impl->lastRenderedSpeed) * sr * 2 * sizeof(float));
+                totalSecs = impl->TickToSeconds((impl->rawEventCount > 0) ? impl->rawEvents[impl->rawEventCount - 1].tick : 0);
+                expectedTotalBytes = (QWORD)((totalSecs / impl->lastRenderedSpeed) * sr * 2 * sizeof(float));
+                expectedTotalBytes += (QWORD)(3.0 * sr * 2 * sizeof(float));
+                expectedTotalBytes -= expectedTotalBytes % (2 * sizeof(float));
+                totalBytes = expectedTotalBytes;
 
-                uint64_t targetPhysicalMicros = (uint64_t)(currentVirtualMicros / impl->lastRenderedSpeed);
-                QWORD bytePos = (QWORD)((targetPhysicalMicros / 1000000.0) * sr * 2 * sizeof(float));
-                BASS_ChannelSetPosition(decStream, bytePos, BASS_POS_BYTE);
-                
-                QWORD actualBytePos = BASS_ChannelGetPosition(decStream, BASS_POS_BYTE);
+                double targetPhysicalSecs = (currentVirtualMicros / 1000000.0) / impl->lastRenderedSpeed;
+                flushToTime(targetPhysicalSecs);
                 
                 std::lock_guard<std::mutex> lk(impl->pcmMutex);
                 std::fill(impl->pcm.begin(), impl->pcm.end(), 0.0f);
-                impl->pcmWritePos = actualBytePos / sizeof(float);
+                
+                // FIX 2: Multiply frames by 2! (Stereo uses 2 floats per frame)
+                impl->pcmWritePos = totalDecodedFrames * 2; 
                 impl->pcmReadPos = impl->pcmWritePos;
                 
                 impl->prSeekFlush.store(true); 
-                
-                decoded = actualBytePos;
                 impl->prDone.store(false);
                 impl->seekReq.store(false);
-                if (totalBytes > 0) impl->prProgress.store(std::min(1.0f, (float)decoded / (float)totalBytes));
+                if (totalBytes > 0) impl->prProgress.store(std::min(1.0f, (float)decodedBytes / (float)totalBytes));
                 continue;
             }
             
-            // Dynamic Ring Buffer Resize -> Gapless transfer
             if (impl->prNeedsResize.exchange(false)) {
                 size_t desiredCapacity = (size_t)(impl->cfg.preRenderBufferSec * sr * 2);
                 if (desiredCapacity < sr * 2) desiredCapacity = sr * 2;
@@ -687,18 +669,18 @@ void BassPreRenderEngine::StartPreRender(const void* rawEvents, size_t eventCoun
                 }
             }
 
-            // Seek event processing
             if (impl->seekReq.exchange(false)) {
                 uint64_t targetVirtualMicros = impl->seekTargetMicros.load();
-                uint64_t targetPhysicalMicros = (uint64_t)(targetVirtualMicros / impl->lastRenderedSpeed);
-                QWORD bytePos = (QWORD)((targetPhysicalMicros / 1000000.0) * sr * 2 * sizeof(float));
-                BASS_ChannelSetPosition(decStream, bytePos, BASS_POS_BYTE);
+                double targetPhysicalSecs = (targetVirtualMicros / 1000000.0) / impl->lastRenderedSpeed;
                 
-                QWORD actualBytePos = BASS_ChannelGetPosition(decStream, BASS_POS_BYTE);
+                flushToTime(targetPhysicalSecs);
+                
                 std::lock_guard<std::mutex> lk(impl->pcmMutex);
-                impl->pcmWritePos = actualBytePos / sizeof(float);
+                
+                // FIX 3: Multiply frames by 2! 
+                impl->pcmWritePos = totalDecodedFrames * 2; 
                 impl->pcmReadPos = impl->pcmWritePos;
-                decoded = actualBytePos;
+                
                 impl->prDone.store(false);
             }
 
@@ -718,10 +700,77 @@ void BassPreRenderEngine::StartPreRender(const void* rawEvents, size_t eventCoun
 
             if (space == 0) continue;
 
-            uint64_t floatsToRead = std::min((uint64_t)(kDecodeChunk / sizeof(float)), space);
-            DWORD got = BASS_ChannelGetData(decStream, chunk.data(), (DWORD)(floatsToRead * sizeof(float)) | BASS_DATA_FLOAT);
+            uint64_t maxAskFloats = std::min((uint64_t)(kDecodeChunk / sizeof(float)), space);
+            uint64_t maxAskFrames = maxAskFloats / 2; 
+            if (maxAskFrames == 0) continue;
+
+                        uint64_t framesToRender = maxAskFrames;
+            double currentPhysicalTime = (double)totalDecodedFrames / sr;
             
-            if (got == (DWORD)-1 || got == 0) {
+            if (currentEventIdx < impl->rawEventCount) {
+                // 1. Send all events that fall on or before the current physical time
+                while (currentEventIdx < impl->rawEventCount) {
+                    const auto& ev = impl->rawEvents[currentEventIdx];
+                    double evVirt = impl->TickToSeconds(ev.tick);
+                    double evPhys = evVirt / impl->lastRenderedSpeed;
+                    
+                    // Added +1e-9 epsilon for floating point safety
+                    if (evPhys <= currentPhysicalTime + 1e-9) {
+                        sendEvent(ev);
+                        currentEventIdx++;
+                    } else {
+                        break;
+                    }
+                }
+                
+                // 2. Safely calculate frames until the next event without getting stuck
+                if (currentEventIdx < impl->rawEventCount) {
+                    double nextEvVirt = impl->TickToSeconds(impl->rawEvents[currentEventIdx].tick);
+                    double nextEvPhys = nextEvVirt / impl->lastRenderedSpeed;
+                    
+                    double deltaSecs = nextEvPhys - currentPhysicalTime;
+                    if (deltaSecs <= 0.0) deltaSecs = 0.0;
+                    
+                    // Use std::ceil to ensure we cover the remaining fractional frame
+                    uint64_t diffFrames = (uint64_t)std::ceil(deltaSecs * sr);
+                    
+                    // CRITICAL FIX: We must NEVER render 0 frames, otherwise the thread stalls!
+                    if (diffFrames == 0) diffFrames = 1;
+                    
+                    if (diffFrames < framesToRender) {
+                        framesToRender = diffFrames;
+                    }
+                }
+            } else if (!trackEnd) {
+                trackEnd = true;
+                for (uint8_t ch = 0; ch < 16; ++ch) {
+                    uint32_t msg1 = (0xB0 | ch) | (123 << 8) | (0 << 16);
+                    BASS_MIDI_StreamEvents(localDec, BASS_MIDI_EVENTS_RAW, &msg1, 3);
+                    uint32_t msg2 = (0xB0 | ch) | (64 << 8) | (0 << 16);
+                    BASS_MIDI_StreamEvents(localDec, BASS_MIDI_EVENTS_RAW, &msg2, 3);
+                }
+            }
+
+            // Track Finish condition: Safely wait when the track is completely rendered
+            if (currentEventIdx >= impl->rawEventCount && (totalDecodedFrames * 2 * sizeof(float)) >= totalBytes) {
+                impl->prDone.store(true);
+                impl->prProgress.store(1.0f);
+                std::unique_lock<std::mutex> lk(impl->pcmMutex);
+                impl->pcmCV.wait(lk, [&]{ return !impl->prRunning.load() || impl->seekReq.load() || impl->prNeedsRebuild.load() || impl->prNeedsResize.load(); });
+                continue;
+            }
+
+            // Fallback safety
+            if (framesToRender == 0) framesToRender = 1;
+
+            DWORD askBytes = (DWORD)(framesToRender * 2 * sizeof(float));
+            DWORD got = 0;
+            if (askBytes > 0) {
+                got = BASS_ChannelGetData(localDec, chunk.data(), askBytes | BASS_DATA_FLOAT);
+                if (got == (DWORD)-1) got = 0;
+            }
+            
+            if (got == 0 && currentEventIdx >= impl->rawEventCount && totalDecodedFrames * 2 * sizeof(float) >= totalBytes) {
                 impl->prDone.store(true);
                 impl->prProgress.store(1.0f);
                 std::unique_lock<std::mutex> lk(impl->pcmMutex);
@@ -730,7 +779,9 @@ void BassPreRenderEngine::StartPreRender(const void* rawEvents, size_t eventCoun
             }
             
             uint64_t gotFloats = got / sizeof(float);
-            {
+            uint64_t gotFrames = gotFloats / 2;
+
+            if (gotFloats > 0) {
                 std::lock_guard<std::mutex> lk(impl->pcmMutex);
                 uint64_t writeIdx = impl->pcmWritePos % capacity;
                 uint64_t firstPart = std::min(gotFloats, capacity - writeIdx);
@@ -742,39 +793,43 @@ void BassPreRenderEngine::StartPreRender(const void* rawEvents, size_t eventCoun
                 impl->pcmWritePos += gotFloats;
             }
             
-            decoded += got;
-            if (totalBytes > 0) impl->prProgress.store(std::min(1.0f, (float)decoded / (float)totalBytes));
+            totalDecodedFrames += gotFrames;
+            decodedBytes = totalDecodedFrames * 2 * sizeof(float);
+            if (totalBytes > 0) impl->prProgress.store(std::min(1.0f, (float)decodedBytes / (float)totalBytes));
 
             {
-                uint64_t capacity = impl->pcm.size();
-                uint64_t used     = 0;
+                uint64_t ringCapacity = impl->pcm.size();
+                uint64_t used         = 0;
                 { std::lock_guard<std::mutex> lk(impl->pcmMutex); used = impl->pcmWritePos - impl->pcmReadPos; }
 
-                if (used > capacity * 8 / 10)
-                    std::this_thread::yield(); 
+                if (used > ringCapacity * 8 / 10) std::this_thread::yield(); 
 
-                if (decStream) {
+                if (localDec) {
                     double health = (double)used / 2.0 / impl->cfg.sampleRate;
+                    double virtualHealth = health * (double)impl->lastRenderedSpeed;
                     const double fullSec = 2.0;
                     int minV = impl->cfg.lowBufferMinVoices;
                     int maxV = impl->cfg.voices;
                     int targetVoices;
-                    if (health >= fullSec) {
+                    if (virtualHealth >= fullSec) {
                         targetVoices = maxV;
                     } else {
-                        float t = (float)(health / fullSec); 
+                        float t = (float)(virtualHealth / fullSec);
                         targetVoices = (int)(minV + t * (maxV - minV));
                         targetVoices = std::clamp(targetVoices, minV, maxV);
                     }
                     static int s_lastVoices = -1;
                     if (targetVoices != s_lastVoices) {
-                        BASS_ChannelSetAttribute(decStream, BASS_ATTRIB_MIDI_VOICES, (float)targetVoices);
+                        BASS_ChannelSetAttribute(localDec, BASS_ATTRIB_MIDI_VOICES, (float)targetVoices);
                         s_lastVoices = targetVoices;
                     }
                 }
             }
         }
-        BASS_StreamFree(decStream);
+        if (localDec) {
+            BASS_StreamFree(localDec);
+            impl->decStream = 0;
+        }
 
         if (!impl->prRunning.load()) return;
         impl->prRunning.store(false);
@@ -814,7 +869,6 @@ double BassPreRenderEngine::GetBufferHealthSeconds() const {
 void BassPreRenderEngine::SendMidiData(uint32_t msg) {
     if (!impl || !impl->midiStream) return;
     const uint8_t status  = msg & 0xFF;
-    const uint8_t data1   = (msg >> 8) & 0xFF;
     const uint8_t data2   = (msg >> 16) & 0xFF;
     double bufHealth = GetBufferHealthSeconds();
     uint8_t velIgnore = impl->GetDynamicVelIgnore(bufHealth);
@@ -939,6 +993,55 @@ void BassPreRenderEngine::SeekTo(uint64_t seekVirtualMicros) {
         QWORD bytePos = BASS_ChannelSeconds2Bytes(impl->midiStream, (double)seekVirtualMicros / 1'000'000.0);
         BASS_ChannelSetPosition(impl->midiStream, bytePos, BASS_POS_BYTE);
     }
+}
+
+uint64_t BassPreRenderEngine::TickToMicros(uint32_t tick) const {
+    if (!impl) return 0;
+    std::lock_guard<std::mutex> lk(impl->tempoMutex);
+    if (impl->tempoMap.empty()) return 0;
+
+    auto it = std::upper_bound(impl->tempoMap.begin(), impl->tempoMap.end(), tick,
+        [](uint32_t val, const TempoPoint& pt) { return val < pt.tick; });
+
+    if (it == impl->tempoMap.begin()) return 0;
+    const auto& pt = *(it - 1);
+
+    double deltaTick = (tick >= pt.tick) ? (double)(tick - pt.tick) : 0.0;
+    double ppqVal = impl->cachedPpq > 0 ? (double)impl->cachedPpq : 480.0;
+
+    double secs = pt.startSecs + (deltaTick * ((double)pt.tempoMicros / 1000000.0)) / ppqVal;
+    return (uint64_t)(secs * 1000000.0);
+}
+
+uint32_t BassPreRenderEngine::MicrosToTick(uint64_t micros) const {
+    if (!impl) return 0;
+    std::lock_guard<std::mutex> lk(impl->tempoMutex);
+    if (impl->tempoMap.empty()) return 0;
+
+    double targetSecs = (double)micros / 1000000.0;
+    auto it = std::upper_bound(impl->tempoMap.begin(), impl->tempoMap.end(), targetSecs,
+        [](double val, const TempoPoint& pt) { return val < pt.startSecs; });
+
+    if (it == impl->tempoMap.begin()) return 0;
+    const auto& pt = *(it - 1);
+
+    double deltaSecs = (targetSecs >= pt.startSecs) ? (targetSecs - pt.startSecs) : 0.0;
+    double ppqVal = impl->cachedPpq > 0 ? (double)impl->cachedPpq : 480.0;
+
+    return pt.tick + (uint32_t)((deltaSecs * ppqVal) / ((double)pt.tempoMicros / 1000000.0));
+}
+
+uint32_t BassPreRenderEngine::GetPositionTick() const {
+    return MicrosToTick(GetPositionMicros());
+}
+
+void BassPreRenderEngine::SeekToTick(uint32_t tick) {
+    SeekTo(TickToMicros(tick));
+}
+
+const std::vector<TempoPoint>& BassPreRenderEngine::GetTempoMap() const {
+    static const std::vector<TempoPoint> empty;
+    return impl ? impl->tempoMap : empty;
 }
 
 bool BassPreRenderEngine::IsPlaying() const {

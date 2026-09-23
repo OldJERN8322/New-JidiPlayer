@@ -79,27 +79,29 @@ inline void DrawLagSimulatorPanel(MidiOutputEngine& engine)
 
     struct Preset { const char* label; int64_t eps; const char* tip; };
     static constexpr Preset kPresets[] = {
-		{ "Potato",   	512,         "Fishy usage." 						  				},
-		{ "Lower",   	1024,        "Catastrophic - barely a tick per burst" 				},
-		{ "Low",   		8192,        "Heavy lag, clear chord smear"           				},
-		{ "Mid",   		32768,       "Noticeable on dense passages"           				},
-		{ "Default",  	65536,       "Balanced starting point"                				},
-		{ "Standard",	262144,  	 "Different than Default preset x4"       				},
-		{ "Standard+",  524288,      "Near-real-time, light stutter only"     				},
-		{ "Fast",  		1048576,     "Different than Standard preset x4"      				},
-		{ "Fast+",  	2097152,     "Different than Standard preset x8"      				},
-		{ "Faster",  	4194304,     "Different than Fast preset x4"      	  				},
-		{ "Faster+",  	8388608,     "Different than Faster preset x2"        				},
-		{ "Powerful",  	16777216LL,  "Different than Faster preset x4"        				},
-		{ "Powerful+",  20971520LL,  "Synth Powerful Than Syndrv/OmniMIDI (Non-skip event)"	},
-		{ "Uncapped", 	134217728LL, "Effectively unlimited (2^27)"           				},
+		{ "Potato",   	512,         "Fishy usage." 						  						},
+		{ "Lower",   	1024,        "Fishy less usage" 											},
+		{ "Low",   		8192,        "Heavy lag, clear chord smear"           						},
+		{ "Mid",   		32768,       "Noticeable on dense passages"           						},
+		{ "Default",  	65536,       "Balanced starting point"                						},
+		{ "Standard-",	131072,  	 "Different than Default preset x2"       						},
+		{ "Standard",	262144,  	 "Non-skip event than 4096 Events Buffer size (Low latency)"    },
+		{ "Standard+",  524288,      "Non-skip event than 8192 Events Buffer size (Low latency)"    },
+		{ "Fast",  		1048576,     "Non-skip event than 16384 Events Buffer size (Low latency)"   },
+		{ "Fast+",  	2097152,     "Non-skip event than 32768 Events Buffer size (Low latency)"   },
+		{ "Faster",  	4194304,     "Non-skip event than 65536 Events Buffer size (Low latency)"   },
+		{ "Faster+",  	8388608,     "Non-skip event than 131072 Events Buffer size (Low latency)"	},
+		{ "Powerful-",  10485760LL,  "Powerful less than Faster preset x2.5"        				},
+		{ "Powerful",  	16777216LL,  "Non-skip event than 262144 Events Buffer size (Low latency)"  },
+		{ "Powerful+",  20971520LL,  "Powerful more than Faster preset x5"							},
+		{ "Uncapped", 	134217728LL, "Effectively unlimited (2^27)"           						},
 	};
 
     ImGui::TextDisabled("Presets:");
     ImGuiStyle& style = ImGui::GetStyle();
     float windowVisibleX2 = ImGui::GetWindowPos().x + ImGui::GetWindowContentRegionMax().x;
 
-    for (int i = 0; i < 14; ++i) {
+    for (int i = 0; i < 16; ++i) {
         const auto& p = kPresets[i];
         bool isCurrent = (s_lagSimEps == p.eps);
 
@@ -111,7 +113,7 @@ inline void DrawLagSimulatorPanel(MidiOutputEngine& engine)
         if (isCurrent) ImGui::PopStyleColor();
         if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s\n%lld EV/s", p.tip, (long long)p.eps);
 
-        if (i < 13) {
+        if (i < 15) {
             float lastButtonX2 = ImGui::GetItemRectMax().x;
             float nextButtonW  = ImGui::CalcTextSize(kPresets[i + 1].label).x + (style.FramePadding.x * 2.0f);
             float nextButtonX2 = lastButtonX2 + style.ItemSpacing.x + nextButtonW;
