@@ -3,7 +3,6 @@ name: Build JidiPlayer
 on:
   push:
     branches: [main]
-    tags: ["v*"]
   pull_request:
   workflow_dispatch:
 
@@ -42,20 +41,18 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force dist | Out-Null
           Copy-Item build\windows\x64\release\jidi-player.exe dist\
-          # BASS needs its DLL next to the exe
           Get-ChildItem -Recurse external -Filter "bass*.dll" |
             Where-Object { $_.FullName -match "x64" -or $_.FullName -notmatch "x86" } |
             Copy-Item -Destination dist\
+          Get-ChildItem dist | Format-Table Name, Length
+
+      - name: Short SHA
+        shell: pwsh
+        run: echo "SHORT_SHA=$('${{ github.sha }}'.Substring(0,7))" >> $env:GITHUB_ENV
 
       - uses: actions/upload-artifact@v4
         with:
-          name: jidi-player-win-x64
+          name: jidi-player-build-${{ github.run_number }}-${{ env.SHORT_SHA }}
           path: dist/
-
-      - name: Publish release (on tag)
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
-        with:
-          files: dist/*
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          retention-days: 7
+          if-no-files-found: error
