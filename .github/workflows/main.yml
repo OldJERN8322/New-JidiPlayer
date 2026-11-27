@@ -1,0 +1,61 @@
+name: Build JidiPlayer
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Setup xmake
+        uses: xmake-io/github-action-setup-xmake@v1
+        with:
+          xmake-version: latest
+          actions-cache-folder: ".xmake-cache"
+
+      - name: Cache xmake packages (raylib, imgui)
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~\AppData\Local\.xmake
+            .xmake
+          key: xmake-${{ runner.os }}-${{ hashFiles('xmake.lua') }}
+          restore-keys: xmake-${{ runner.os }}-
+
+      - name: Configure (MSVC, Release)
+        run: xmake f -p windows -a x64 -m release --vs_runtime=MT -y
+
+      - name: Build
+        run: xmake build -v -y jidi-player
+
+      - name: Collect output
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item build\windows\x64\release\jidi-player.exe dist\
+          # BASS needs its DLL next to the exe
+          Get-ChildItem -Recurse external -Filter "bass*.dll" |
+            Where-Object { $_.FullName -match "x64" -or $_.FullName -notmatch "x86" } |
+            Copy-Item -Destination dist\
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: jidi-player-win-x64
+          path: dist/
+
+      - name: Publish release (on tag)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
